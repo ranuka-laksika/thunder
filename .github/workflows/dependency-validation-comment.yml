@@ -4,7 +4,8 @@ name: Dependency Validation Comment
 # "Dependency Validation" workflow via workflow_run, so it has the write token that a fork
 # pull_request run cannot get. It only reads the result artifact that workflow uploaded; it
 # never checks out or runs the pull request's code, and the artifact fields are escaped before
-# they are shown.
+# they are shown. The PR to comment on is resolved from the trusted workflow_run head commit,
+# not from the artifact, so a crafted PR cannot redirect the comment to another PR.
 on:
   workflow_run:
     workflows: ["Dependency Validation"]
@@ -20,6 +21,7 @@ jobs:
     # upload when no go.mod changed, so the download simply finds nothing and we stop).
     if: github.event.workflow_run.event == 'pull_request'
     permissions:
+      contents: read
       pull-requests: write
       actions: read
     steps:
@@ -40,9 +42,40 @@ jobs:
           script: |
             const fs = require('fs');
 
-            const prNumber = parseInt(fs.readFileSync('result/pr-number.txt', 'utf8').trim(), 10);
+            // Resolve which PR to comment on from the TRUSTED workflow_run head commit, never
+            // from the artifact alone. A crafted fork PR controls the artifact, so trusting its
+            // pr-number would let it redirect this write-access comment to another PR. The
+            // artifact number is only used to disambiguate between PRs that genuinely contain
+            // this run's head commit.
+            const runHeadSha = context.payload.workflow_run.head_sha;
+
+            let artifactPr = NaN;
+            try { artifactPr = parseInt(fs.readFileSync('result/pr-number.txt', 'utf8').trim(), 10); } catch (e) {}
+
+            let prNumber = null;
+            const associated = await github.paginate(
+              github.rest.repos.listPullRequestsAssociatedWithCommit,
+              { owner: context.repo.owner, repo: context.repo.repo, commit_sha: runHeadSha }
+            );
+            const openAssociated = associated.filter((p) => p.state === 'open');
+            if (openAssociated.length === 1) {
+              prNumber = openAssociated[0].number;
+            } else if (openAssociated.length > 1) {
+              const hinted = openAssociated.find((p) => p.number === artifactPr);
+              prNumber = (hinted || openAssociated[0]).number;
+            } else if (Number.isInteger(artifactPr)) {
+              // Fallback: accept the artifact's number only if that PR's head is exactly this
+              // run's head commit — a forged number cannot satisfy this.
+              try {
+                const { data: pr } = await github.rest.pulls.get({
+                  owner: context.repo.owner, repo: context.repo.repo, pull_number: artifactPr,
+                });
+                if (pr.head.sha === runHeadSha) prNumber = pr.number;
+              } catch (e) {}
+            }
+
             if (!Number.isInteger(prNumber)) {
-              core.setFailed('The result artifact has no valid PR number.');
+              core.setFailed(`Could not resolve a PR for workflow_run head ${runHeadSha}.`);
               return;
             }
             const outcome = fs.existsSync('result/outcome.txt')
